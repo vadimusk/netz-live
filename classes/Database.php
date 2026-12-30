@@ -285,69 +285,65 @@ class Database {
   /**
    * Updates the generation and cross-border flow data.
    *
-   * @param array         $generation        The generation data
-   * @param array<string> $generationColumns The generation columns
-   * @param array         $transfers         The flow data
-   * @param array<string> $transferColumns   The flow columns
-   * @param ?string       $latestTransfer    The latest quarter hour the flows
-   *                                          cover, quoted for SQL, or null
+   * A quarter hour written for the first time starts with the flows of the one
+   * before it, and each border's own figures are then written over those. The
+   * flows are published behind the generation, and a border can stop being
+   * published altogether, so without this the newest quarter hours would show
+   * a full generation mix against no trade.
+   *
+   * @param array                $generation        The generation data
+   * @param array<string>        $generationColumns The generation columns
+   * @param array<string,array>  $transfers         The flow data, as rows of
+   *                                                a time and a value by
+   *                                                column, for quarter hours
+   *                                                in the generation data;
+   *                                                a border not read is absent
+   * @param array<string>        $transferColumns   The flow columns
    */
   public function updateGeneration(
-    array   $generation,
-    array   $generationColumns,
-    array   $transfers,
-    array   $transferColumns,
-    ?string $latestTransfer
+    array $generation,
+    array $generationColumns,
+    array $transfers,
+    array $transferColumns
   ): void {
+    $times = array_column($generation, 0);
+
+    if (count($times) === 0) {
+      return;
+    }
+
+    $stored = array_column($this->connection->query(
+      'SELECT time FROM past_quarter_hours WHERE time>=' . min($times)
+    )->fetch_all(), 0);
+
+    $new = array_diff($times, array_map(fn ($time) => '"' . $time . '"', $stored));
+
+    sort($new);
+
     $this->updatePastTimeSeries(
       'past_quarter_hours',
       $generationColumns,
       $generation
     );
 
-    $this->updatePastTimeSeries(
-      'past_quarter_hours',
-      $transferColumns,
-      $transfers
-    );
-
-    if ($latestTransfer !== null) {
-      $this->propagateTransfers($transferColumns, $latestTransfer);
-    }
-  }
-
-  /**
-   * Carries the most recent flow figures forward over the quarter hours the
-   * flow data doesn't reach yet.
-   *
-   * Flows are published a couple of hours after the fact, while generation
-   * is current, so without this the newest quarter hours would show a full
-   * generation mix against no trade at all. The carried-forward figures are
-   * overwritten with the real ones as soon as they arrive, and the same
-   * approach is what upstream uses for its own slower series.
-   *
-   * @param array<string> $columns The flow columns
-   * @param string        $time    The latest quarter hour the flows cover,
-   *                                quoted for SQL
-   */
-  private function propagateTransfers(array $columns, string $time): void {
-    $row = $this->connection->query(
-      'SELECT ' . implode(',', $columns)
-      . ' FROM past_quarter_hours WHERE time=' . $time
-    )->fetch_assoc();
-
-    if ($row === null) {
-      return;
+    // in order, so that each takes up what the one before it was given
+    foreach ($new as $time) {
+      $this->connection->query(
+        'UPDATE past_quarter_hours AS q JOIN (SELECT '
+        . implode(',', $transferColumns)
+        . ' FROM past_quarter_hours WHERE time<' . $time
+        . ' ORDER BY time DESC LIMIT 1) AS p SET '
+        . implode(',', array_map(
+          fn ($column) => 'q.' . $column . '=p.' . $column,
+          $transferColumns
+        ))
+        . ' WHERE q.time=' . $time
+      );
     }
 
-    $this->connection->query(
-      'UPDATE past_quarter_hours SET '
-      . implode(',', array_map(
-        fn ($column) => $column . '=' . (float)$row[$column],
-        $columns
-      ))
-      . ' WHERE time>' . $time
-    );
+    foreach ($transfers as $column => $rows) {
+      $this->updatePastTimeSeries('past_quarter_hours', [$column], $rows);
+    }
   }
 
   /**

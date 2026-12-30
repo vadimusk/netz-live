@@ -107,6 +107,17 @@ class Emissions {
   private const LONG_PERIOD = 28 * 24 * 60 * 60;
 
   /**
+   * The number of seconds to allow for connecting, and for each wait on the
+   * answer, on most updates. PHP's own default is a minute, and from
+   * 29 December 2026, with Energy-Charts not answering at all, every update
+   * stood still for the whole of it before the pages were written.
+   */
+  private const TIMEOUT = 15;
+
+  /** The same for the once-a-day read of the month, which takes longer. */
+  private const LONG_TIMEOUT = 60;
+
+  /**
    * Updates the emissions data.
    *
    * @param Database $database The database instance
@@ -208,7 +219,9 @@ class Emissions {
       'https://api.energy-charts.info/co2eq?country=de&start=%s&end=%s',
       gmdate('Y-m-d\\TH:i\\Z', time() - $period),
       gmdate('Y-m-d\\TH:i\\Z', time())
-    ));
+    ), false, stream_context_create(['http' => [
+      'timeout' => $period === self::PERIOD ? self::TIMEOUT : self::LONG_TIMEOUT
+    ]]));
 
     if ($rawData === false) {
       throw new DataException('Failed to read data');

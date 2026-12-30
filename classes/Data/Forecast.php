@@ -299,8 +299,17 @@ class Forecast {
     $areas = Entsoe::readForecastsByDomain(
       array_map(fn ($area) => $area[0], Generation::AREAS),
       $from,
-      time() + self::FUTURE
+      time() + self::FUTURE,
+      $failures
     );
+
+    // an operator whose request failed has not said it files no forecast
+    if (count($failures) !== 0) {
+      throw new DataException(
+        'Failed to read the forecasts of ' . implode(', ', array_keys($failures))
+        . ' (' . implode(', ', array_unique($failures)) . ')'
+      );
+    }
 
     $filled    = [];
     $estimated = [];

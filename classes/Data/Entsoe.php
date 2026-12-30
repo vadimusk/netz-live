@@ -130,12 +130,15 @@ class Entsoe {
    * in parallel.
    *
    * Returns an array mapping each key to what readGeneration returns for its
-   * domain.
+   * domain. A domain whose request failed is absent, and named among the
+   * failures instead, so that it does not cost the others theirs.
    *
-   * @param array<string,string> $domains Keys mapped to domains
-   * @param int                  $from    The earliest Unix timestamp of interest
-   * @param ?int                 $to      The latest Unix timestamp of interest;
-   *                                      defaults to now
+   * @param array<string,string> $domains  Keys mapped to domains
+   * @param int                  $from     The earliest Unix timestamp of interest
+   * @param ?int                 $to       The latest Unix timestamp of interest;
+   *                                       defaults to now
+   * @param array<string,string> $failures Set to the keys whose requests
+   *                                       failed, mapped to the reasons
    *
    * @return array<string,array{generation:array<string,array<string,float>>,consumption:array<string,array<string,float>>}>
    *
@@ -144,9 +147,10 @@ class Entsoe {
   public static function readGenerationByDomain(
     array $domains,
     int   $from,
-    ?int  $to = null
+    ?int  $to,
+    ?array &$failures
   ): array {
-    $bodies = self::fetch(array_map(
+    list($bodies, $failed) = self::request(array_map(
       fn ($domain) => self::query([
         'documentType' => 'A75',
         'processType'  => 'A16',
@@ -155,10 +159,15 @@ class Entsoe {
       array_values($domains)
     ));
 
-    $result = [];
+    $result   = [];
+    $failures = [];
 
     foreach (array_keys($domains) as $position => $key) {
-      $result[$key] = self::generation($bodies[$position]);
+      if (isset($failed[$position])) {
+        $failures[$key] = $failed[$position];
+      } else {
+        $result[$key] = self::generation($bodies[$position]);
+      }
     }
 
     return $result;
@@ -228,11 +237,15 @@ class Entsoe {
    * Germany, whose forecasts the country's is the sum of.
    *
    * Returns an array mapping each key to what readForecasts returns for its
-   * domain.
+   * domain. A domain with a failed request is absent, and named among the
+   * failures instead.
    *
-   * @param array<string,string> $domains Keys mapped to domains
-   * @param int                  $from    The earliest Unix timestamp of interest
-   * @param int                  $to      The latest Unix timestamp of interest
+   * @param array<string,string> $domains  Keys mapped to domains
+   * @param int                  $from     The earliest Unix timestamp of interest
+   * @param int                  $to       The latest Unix timestamp of interest
+   * @param array<string,string> $failures Set to the keys whose requests
+   *                                       failed, mapped to the reasons
+   * @param bool                 $load     Whether to read the load as well
    *
    * @return array<string,array<string,array<string,float>>>
    *
@@ -241,35 +254,48 @@ class Entsoe {
   public static function readForecastsByDomain(
     array $domains,
     int   $from,
-    int   $to
+    int   $to,
+    ?array &$failures,
+    bool  $load = true
   ): array {
     $queries = [];
+    $index   = [];
 
-    foreach ($domains as $domain) {
+    foreach ($domains as $key => $domain) {
+      $index[]   = $key;
       $queries[] = self::query(
         ['documentType' => 'A69', 'processType' => 'A01', 'in_Domain' => $domain],
         $from,
         $to
       );
 
-      $queries[] = self::query(
-        ['documentType' => 'A65', 'processType' => 'A01', 'outBiddingZone_Domain' => $domain],
-        $from,
-        $to
-      );
+      if ($load) {
+        $index[]   = $key;
+        $queries[] = self::query(
+          ['documentType' => 'A65', 'processType' => 'A01', 'outBiddingZone_Domain' => $domain],
+          $from,
+          $to
+        );
+      }
     }
 
-    $bodies = self::fetch($queries);
-    $result = [];
+    list($bodies, $failed) = self::request($queries);
 
-    foreach (array_keys($domains) as $position => $key) {
-      $result[$key] = self::forecasts([
-        $bodies[2 * $position],
-        $bodies[2 * $position + 1]
-      ]);
+    $failures = [];
+    $grouped  = [];
+
+    foreach ($index as $position => $key) {
+      $grouped[$key][] = $bodies[$position];
+
+      if (isset($failed[$position])) {
+        $failures[$key] = $failed[$position];
+      }
     }
 
-    return $result;
+    return array_map(
+      self::forecasts(...),
+      array_diff_key($grouped, $failures)
+    );
   }
 
   /**
@@ -339,13 +365,20 @@ class Entsoe {
    * @param array<string,array{0:string,1:array<string>}> $borders
    * @param int  $from The earliest Unix timestamp of interest
    * @param ?int $to   The latest Unix timestamp of interest; defaults to now
+   * @param bool $partial Whether to leave out a border whose request failed
+   *                      rather than fail them all
    *
    * @return array<string,array<string,float>>
    *
    * @throws DataException If the data was invalid
    */
-  public static function readFlows(array $borders, int $from, ?int $to = null): array {
-    return self::readExchanges(['documentType' => 'A11'], $borders, $from, $to);
+  public static function readFlows(
+    array $borders,
+    int   $from,
+    ?int  $to      = null,
+    bool  $partial = false
+  ): array {
+    return self::readExchanges(['documentType' => 'A11'], $borders, $from, $to, $partial);
   }
 
   /**
@@ -385,6 +418,7 @@ class Entsoe {
    * @param array<string,array{0:string,1:array<string>}> $borders
    * @param int  $from The earliest Unix timestamp of interest
    * @param ?int $to   The latest Unix timestamp of interest
+   * @param bool $partial Whether to leave out a border whose request failed
    *
    * @return array<string,array<string,float>>
    *
@@ -394,7 +428,8 @@ class Entsoe {
     array $parameters,
     array $borders,
     int   $from,
-    ?int  $to
+    ?int  $to,
+    bool  $partial = false
   ): array {
     $queries = [];
     $index   = [];
@@ -418,7 +453,11 @@ class Entsoe {
     // been filled forward, because they are published independently
     $sides = [];
 
-    foreach (self::fetch($queries) as $position => $body) {
+    list($bodies, $failed) = $partial
+      ? self::request($queries)
+      : [self::fetch($queries), []];
+
+    foreach ($bodies as $position => $body) {
       list($column, $side) = $index[$position];
 
       $sides[$column][$side] = [];
@@ -432,6 +471,11 @@ class Entsoe {
           $sides[$column][$side][$time] = $value;
         }
       }
+    }
+
+    // a border with one direction missing would be reported from half of it
+    foreach (array_keys($failed) as $position) {
+      unset($sides[$index[$position][0]]);
     }
 
     $flows = [];
@@ -592,6 +636,28 @@ class Entsoe {
    * @throws DataException If a request failed
    */
   private static function fetch(array $urls): array {
+    list($bodies, $failures) = self::request($urls);
+
+    if (count($failures) !== 0) {
+      throw new DataException(
+        'Failed ' . count($failures) . ' of ' . count($urls)
+        . ' requests (' . implode(', ', array_unique($failures)) . ')'
+      );
+    }
+
+    return $bodies;
+  }
+
+  /**
+   * Performs a set of requests in parallel and returns the response bodies as
+   * fetch does, and the reasons for those that failed, both keyed by their
+   * position in the request list. A failed request has a null body.
+   *
+   * @param array<string> $urls The URLs
+   *
+   * @return array{0:array<int,?string>,1:array<int,string>}
+   */
+  private static function request(array $urls): array {
     $multi   = curl_multi_init();
     $handles = [];
 
@@ -631,8 +697,8 @@ class Entsoe {
         // acknowledgement document, which is an answer rather than a failure
         $bodies[$position] = null;
       } else {
-        $bodies[$position] = null;
-        $failures[]        = ($code === 0 ? 'timeout' : (string)$code);
+        $bodies[$position]   = null;
+        $failures[$position] = ($code === 0 ? 'timeout' : (string)$code);
       }
 
       curl_multi_remove_handle($multi, $handle);
@@ -640,16 +706,9 @@ class Entsoe {
 
     curl_multi_close($multi);
 
-    if (count($failures) !== 0) {
-      throw new DataException(
-        'Failed ' . count($failures) . ' of ' . count($urls)
-        . ' requests (' . implode(', ', array_unique($failures)) . ')'
-      );
-    }
-
     ksort($bodies);
 
-    return $bodies;
+    return [$bodies, $failures];
   }
 
   /** Returns whether an acknowledgement document reports an empty result. */

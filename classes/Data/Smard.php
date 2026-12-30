@@ -43,6 +43,8 @@ class Smard {
    * @param int        $from    The earliest Unix timestamp of interest
    * @param float      $divisor The divisor converting reported values to the
    *                             stored unit; defaults to the power one
+   * @param bool       $partial Whether to leave a series without data empty
+   *                             rather than fail them all
    *
    * @return array<int,array<string,float>>
    *
@@ -51,7 +53,8 @@ class Smard {
   public static function read(
     array $ids,
     int   $from,
-    float $divisor = self::DIVISOR
+    float $divisor = self::DIVISOR,
+    bool  $partial = false
   ): array {
     $series = [];
 
@@ -66,7 +69,7 @@ class Smard {
         }
       }
 
-      if (count($series[$id]) === 0) {
+      if (count($series[$id]) === 0 && !$partial) {
         throw new DataException('No data for series ' . $id);
       }
     }

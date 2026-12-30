@@ -310,6 +310,12 @@ class Generation {
    * are drawn against the DE-LU bidding zone and return nothing at all when
    * asked for against the control area. Denmark is two bidding zones, whose
    * flows sum to the country's.
+   *
+   * The Netherlands is read against the bidding zone too, though it is filed
+   * under both: its flows against the control area stopped at 17:45 UTC on
+   * 27 December 2026, along with TenneT's generation, and those against the
+   * bidding zone carried on. The two were identical on all 2592 quarter hours
+   * of the 27 days before.
    */
   public const TRANSFER_DOMAINS = [
     'austria'        => [Entsoe::CONTROL_AREA, ['10YAT-APG------L']],
@@ -318,7 +324,7 @@ class Generation {
     'denmark'        => [Entsoe::BIDDING_ZONE, ['10YDK-1--------W', '10YDK-2--------M']],
     'france'         => [Entsoe::CONTROL_AREA, ['10YFR-RTE------C']],
     'luxembourg'     => [Entsoe::CONTROL_AREA, ['10YLU-CEGEDEL-NQ']],
-    'netherlands'    => [Entsoe::CONTROL_AREA, ['10YNL----------L']],
+    'netherlands'    => [Entsoe::BIDDING_ZONE, ['10YNL----------L']],
     'norway'         => [Entsoe::BIDDING_ZONE, ['10YNO-2--------T']],
     'poland'         => [Entsoe::CONTROL_AREA, ['10YPL-AREA-----S']],
     'sweden'         => [Entsoe::BIDDING_ZONE, ['10Y1001A1001A47J']],
@@ -417,27 +423,16 @@ class Generation {
       $generation = self::readGenerationFromSmard(max($from, time() - self::LONG_PERIOD));
     }
 
-    try {
-      $transfers = self::readTransfers($from);
-    } catch (DataException $exception) {
-      echo '(SMARD fallback for flows: ' . $exception->getMessage() . ') ';
-
-      $transfers = self::readTransfersFromSmard(max($from, time() - self::LONG_PERIOD));
-    }
-
-    // flows are held to the quarter hours the generation reaches. They are
-    // published within minutes of each other and either can arrive first, so
-    // letting the flows write a quarter hour of their own would show a full
-    // set of cross-border figures against a generation mix of nothing until
-    // the generation caught up a few minutes later.
-    $transfers = array_intersect_key($transfers, $generation);
-
+    // the flows are written for the quarter hours the generation reaches.
+    // They are published within minutes of each other and either can arrive
+    // first, so letting the flows write a quarter hour of their own would
+    // show a full set of cross-border figures against a generation mix of
+    // nothing until the generation caught up a few minutes later.
     $database->updateGeneration(
       self::rows($generation, self::GENERATION_COLUMNS),
       self::GENERATION_COLUMNS,
-      self::rows($transfers, self::TRANSFER_COLUMNS),
-      self::TRANSFER_COLUMNS,
-      count($transfers) === 0 ? null : max(array_keys($transfers))
+      self::readTransfers($from, array_keys($generation)),
+      self::TRANSFER_COLUMNS
     );
   }
 
@@ -452,13 +447,15 @@ class Generation {
    * @throws DataException If the data was invalid
    */
   private static function readGeneration(int $from): array {
-    $read = self::readAreas($from);
+    $areas = array_keys(self::AREAS);
+    $read  = self::readAreas($areas, $from, AreaCache::load()['generation']);
 
     // an operator that has stopped needs its last report, and the day before
-    // it, to be estimated from. Where the window does not reach that far back
-    // it is read again from there, and no further: an operator three hours
-    // behind needs three more hours, not the week. One with no report in the
-    // window at all is looked for over the week.
+    // it, to be estimated from, and the others' figures for that day beside
+    // it. Those are kept from one update to the next (see AreaCache), so this
+    // reads further back only where they are not: on the first update, and
+    // after an outage. An operator with no report at all is looked for over
+    // the week.
     $needed = $from;
 
     foreach ($read as $area) {
@@ -472,19 +469,29 @@ class Generation {
       );
     }
 
-    $needed = max($needed, time() - self::LONG_PERIOD);
+    $needed  = max($needed, time() - self::LONGEST_PERIOD);
+    $lacking = array_keys(array_filter($read, fn ($area) => $area['entry']['from'] > $needed));
 
-    if ($needed < $from) {
-      $from = $needed;
-      $read = self::readAreas($from);
+    if (count($lacking) !== 0) {
+      $read = array_replace($read, self::readAreas(
+        $lacking,
+        $needed,
+        array_map(fn ($area) => $area['entry'], $read)
+      ));
     }
 
-    // the quarter hours at least MINIMUM_REPORTED of the four have reported
+    self::storeAreas($read);
+
+    // the quarter hours of the period asked for that at least
+    // MINIMUM_REPORTED of the four have reported
+    $start  = gmdate('"Y-m-d H:i:s"', $from);
     $counts = [];
 
     foreach ($read as $area) {
       foreach (array_keys($area['covered']) as $time) {
-        $counts[$time] = ($counts[$time] ?? 0) + 1;
+        if ($time >= $start) {
+          $counts[$time] = ($counts[$time] ?? 0) + 1;
+        }
       }
     }
 
@@ -553,38 +560,72 @@ class Generation {
       $data[$time]['estimated']          = $mask;
     }
 
+    if (count($data) === 0) {
+      throw new DataException('An operator has nothing to be estimated from');
+    }
+
     return self::complete($data, self::GENERATION_COLUMNS);
   }
 
   /**
-   * Reads the four control areas, returning for each its generation and
-   * consumption series as Entsoe::readGeneration returns them, and the
-   * quarter hours its core types all reach, as a set.
+   * Reads control areas, returning for each its generation and consumption
+   * series as Entsoe::readGeneration returns them, the quarter hours its core
+   * types all reach, as a set, and the entry to store for it.
    *
-   * @param int $from The earliest Unix timestamp of interest
+   * An area whose request fails is returned as it was last read, so that it is
+   * estimated from there like one that has not reported.
    *
-   * @return array<string,array{generation:array<string,array<string,float>>,consumption:array<string,array<string,float>>,covered:array<string,true>}>
+   * @param array<string>       $names  The operators to read
+   * @param int                 $from   The earliest Unix timestamp of interest
+   * @param array<string,array> $stored The stored entries, by operator
    *
-   * @throws DataException If the data was invalid
+   * @return array<string,array{generation:array<string,array<string,float>>,consumption:array<string,array<string,float>>,covered:array<string,true>,entry:array}>
+   *
+   * @throws DataException If the data was invalid, or no area could be read
    */
-  private static function readAreas(int $from): array {
-    $domains = array_map(fn ($area) => $area[0], self::AREAS);
+  private static function readAreas(array $names, int $from, array $stored): array {
+    $domains = [];
 
-    // four requests where there used to be one, and the platform drops one
-    // now and then, as it did through most of 10 November 2026; one failure
-    // is worth a second try before giving way to SMARD, which is hours behind
-    try {
-      $read = Entsoe::readGenerationByDomain($domains, $from);
-    } catch (DataException $exception) {
-      echo '(retried: ' . $exception->getMessage() . ') ';
-
-      $read = Entsoe::readGenerationByDomain($domains, $from);
+    foreach ($names as $name) {
+      $domains[$name] = self::AREAS[$name][0];
     }
 
-    foreach ($read as $name => $area) {
+    $now   = time();
+    $fresh = Entsoe::readGenerationByDomain($domains, $from, $now, $failures);
+
+    // the platform drops a request now and then, as it did through most of
+    // 10 November 2026, and one failure is worth a second try
+    if (count($failures) !== 0) {
+      echo '(retried: ' . self::describe($failures) . ') ';
+
+      $fresh += Entsoe::readGenerationByDomain(
+        array_intersect_key($domains, $failures),
+        $from,
+        $now,
+        $failures
+      );
+    }
+
+    if (count($fresh) === 0) {
+      throw new DataException('No operator could be read: ' . self::describe($failures));
+    }
+
+    if (count($failures) !== 0) {
+      echo '(as last read: ' . self::describe($failures) . ') ';
+    }
+
+    $read = [];
+
+    foreach ($names as $name) {
+      $entry = isset($fresh[$name])
+        ? AreaCache::merge($stored[$name] ?? null, $fresh[$name], $from, $now)
+        : $stored[$name] ?? ['from' => $now, 'to' => $now, 'series' => []];
+
+      $area = ['entry' => $entry];
+
       foreach (['generation', 'consumption'] as $kind) {
         $area[$kind] = self::smoothed(
-          self::checked($area[$kind], 0, self::MAXIMUM_GENERATION)
+          self::checked($entry['series'][$kind] ?? [], 0, self::MAXIMUM_GENERATION)
         );
       }
 
@@ -592,13 +633,51 @@ class Generation {
 
       $area['generation']['B16'] ??= [];
 
-      self::assumeDarkness($area['generation']['B16'], $from);
+      self::assumeDarkness($area['generation']['B16'], $entry['from']);
 
       $area['covered'] = self::intersection($area['generation'], self::AREAS[$name][1]);
+
+      ksort($area['covered']);
+
       $read[$name]     = $area;
     }
 
     return $read;
+  }
+
+  /**
+   * Stores what was read of the areas for the updates after this one: the
+   * week, or for an operator silent for longer, from two days before its last
+   * report, which is what it goes on being estimated from.
+   *
+   * @param array<string,array> $read The areas, as readAreas returns them
+   */
+  private static function storeAreas(array $read): void {
+    $from = time() - self::LONG_PERIOD;
+
+    foreach ($read as $area) {
+      if (count($area['covered']) !== 0) {
+        $from = min($from, self::seconds(array_key_last($area['covered'])) - 2 * 86400);
+      }
+    }
+
+    AreaCache::store('generation', array_map(
+      fn ($area) => AreaCache::trim($area['entry'], $from),
+      $read
+    ));
+  }
+
+  /**
+   * Returns failed requests as text for the update log.
+   *
+   * @param array<string,string> $failures The reasons, by operator
+   */
+  private static function describe(array $failures): string {
+    return implode(', ', array_map(
+      fn ($name, $reason) => $name . ' ' . $reason,
+      array_keys($failures),
+      $failures
+    ));
   }
 
   /**
@@ -676,33 +755,29 @@ class Generation {
 
     // every operator's forecast, read once and only when something is to be
     // estimated: the missing operator's own, and the others' to stand in for
-    // it where it has filed none. From a day before the first quarter hour
-    // missing, which takes in every anchor and the day a share is taken over
+    // it where it has filed none. From a day before the earliest report
+    // anything is estimated from, which is the day a share is taken over
     $first = null;
-    $last  = null;
 
     foreach ($read as $area) {
       foreach ($times as $time) {
         if (!isset($area['covered'][$time])) {
-          $first = $first === null ? $time : min($first, $time);
-          $last  = $last === null ? $time : max($last, $time);
+          $before = array_filter(
+            array_keys($area['covered']),
+            fn ($reported) => $reported < $time
+          );
+
+          $anchor = count($before) === 0 ? $time : max($before);
+          $first  = $first === null ? $anchor : min($first, $anchor);
+
+          break;
         }
       }
     }
 
-    $forecasts = [];
-
-    if ($first !== null) {
-      try {
-        $forecasts = Entsoe::readForecastsByDomain(
-          array_map(fn ($area) => $area[0], self::AREAS),
-          self::seconds($first) - 86400,
-          self::seconds($last) + 900
-        );
-      } catch (DataException $exception) {
-        echo '(operator forecasts unavailable: ' . $exception->getMessage() . ') ';
-      }
-    }
+    $forecasts = $first === null
+      ? []
+      : self::readAreaForecasts(self::seconds($first) - 86400, self::seconds(end($times)) + 900);
 
     foreach ($read as $name => $area) {
       $missing = array_values(array_filter(
@@ -762,6 +837,63 @@ class Generation {
     }
 
     return $estimated;
+  }
+
+  /**
+   * Returns every operator's solar and wind forecasts, as
+   * Entsoe::readForecastsByDomain does, from what is stored where that covers
+   * the period, and read again on the half hour, since one can be filed late.
+   *
+   * @param int $from The earliest Unix timestamp of interest
+   * @param int $to   The latest Unix timestamp of interest
+   *
+   * @return array<string,array<string,array<string,float>>>
+   */
+  private static function readAreaForecasts(int $from, int $to): array {
+    $from    = max($from, time() - self::LONGEST_PERIOD);
+    $entries = AreaCache::load()['forecasts'];
+    $wanted  = [];
+
+    foreach (self::AREAS as $name => $area) {
+      if (
+        Time::isHalfHourly(time())
+        || !isset($entries[$name])
+        || $entries[$name]['from'] > $from
+        || $entries[$name]['to'] < $to
+      ) {
+        $wanted[$name] = $area[0];
+      }
+    }
+
+    if (count($wanted) !== 0) {
+      // an hour ahead, so that the updates before the next half hour find
+      // the quarter hours that arrive by then already covered
+      $end      = time() + 3600;
+      $failures = [];
+
+      try {
+        $fresh = Entsoe::readForecastsByDomain($wanted, $from, $end, $failures, false);
+      } catch (DataException $exception) {
+        $fresh = [];
+
+        echo '(operator forecasts unavailable: ' . $exception->getMessage() . ') ';
+      }
+
+      if (count($failures) !== 0) {
+        echo '(forecasts as last read: ' . self::describe($failures) . ') ';
+      }
+
+      foreach ($fresh as $name => $series) {
+        $entries[$name] = AreaCache::trim(
+          AreaCache::merge($entries[$name] ?? null, ['forecast' => $series], $from, $end),
+          $from
+        );
+      }
+
+      AreaCache::store('forecasts', $entries);
+    }
+
+    return array_map(fn ($entry) => $entry['series']['forecast'] ?? [], $entries);
   }
 
   /**
@@ -1162,69 +1294,135 @@ class Generation {
   }
 
   /**
-   * Reads the flow series and returns an array mapping times to an array
-   * mapping columns to values.
+   * Reads the flows across each border, returning for each the rows to write:
+   * a time and the net import, positive when Germany is drawing power.
    *
-   * @param int $from The earliest Unix timestamp of interest
+   * Every border stands on its own. They used to be written only where all of
+   * them were known, so when the Dutch flows stopped on 27 December 2026 the
+   * newest quarter hours showed no trade with anyone, and one failed request
+   * of the twenty-four could lose the generation read beside them. A border
+   * neither source has read is left out, and keeps what
+   * Database::updateGeneration gives it.
    *
-   * @return array<string,array<string,float>>
+   * @param int           $from  The earliest Unix timestamp of interest
+   * @param array<string> $times The quarter hours the generation reaches
    *
-   * @throws DataException If the data was invalid
+   * @return array<string,array<array{0:string,1:float}>>
    */
-  private static function readTransfers(int $from): array {
-    $flows = self::checked(
-      Entsoe::readFlows(self::TRANSFER_DOMAINS, $from),
-      -self::MAXIMUM_TRANSFER,
-      self::MAXIMUM_TRANSFER
-    );
-    $times = self::allTimes($flows);
-    $data  = [];
+  private static function readTransfers(int $from, array $times): array {
+    $flows = [];
 
-    foreach (self::TRANSFER_COLUMNS as $column) {
-      self::carryForward($data, $column, $flows[$column] ?? [], $times);
+    try {
+      $flows = self::checked(
+        Entsoe::readFlows(self::TRANSFER_DOMAINS, $from, null, true),
+        -self::MAXIMUM_TRANSFER,
+        self::MAXIMUM_TRANSFER
+      );
+    } catch (DataException $exception) {
+      echo '(flows unreadable: ' . $exception->getMessage() . ') ';
     }
 
-    return self::complete($data, self::TRANSFER_COLUMNS);
+    sort($times);
+
+    $rows = [];
+
+    // carried forward to the newest quarter hour, which the flows reach a
+    // little after the generation
+    foreach ($flows as $column => $values) {
+      $rows[$column] = self::transferRows($values, $times);
+    }
+
+    $rows    = array_filter($rows);
+    $missing = array_values(array_diff(self::TRANSFER_COLUMNS, array_keys($rows)));
+
+    if (count($missing) === 0) {
+      return $rows;
+    }
+
+    echo '(SMARD fallback for flows: ' . implode(', ', $missing) . ') ';
+
+    try {
+      $flows = self::readTransfersFromSmard($missing, max($from, time() - self::LONG_PERIOD));
+    } catch (DataException $exception) {
+      echo '(flows held: ' . $exception->getMessage() . ') ';
+
+      return $rows;
+    }
+
+    // not carried past its last figure here: SMARD can be hours behind what
+    // is already stored, which should not be overwritten with it
+    foreach ($flows as $column => $values) {
+      $last = count($values) === 0 ? '' : max(array_keys($values));
+
+      $rows[$column] = self::transferRows(
+        $values,
+        array_filter($times, fn ($time) => $time <= $last)
+      );
+    }
+
+    $rows = array_filter($rows);
+    $held = array_diff($missing, array_keys($rows));
+
+    if (count($held) !== 0) {
+      echo '(flows held: ' . implode(', ', $held) . ') ';
+    }
+
+    return $rows;
   }
 
   /**
-   * Reads the flow series from SMARD, as the fallback.
+   * Returns the rows to write for a border, its flow carried forward over the
+   * quarter hours it leaves out.
    *
-   * @param int $from The earliest Unix timestamp of interest
+   * @param array<string,float> $values The flow, by time
+   * @param array<string>       $times  The quarter hours wanted, in order
+   *
+   * @return array<array{0:string,1:float}>
+   */
+  private static function transferRows(array $values, array $times): array {
+    $data = [];
+
+    self::carryForward($data, 'flow', $values, $times);
+
+    return self::rows($data, ['flow']);
+  }
+
+  /**
+   * Reads the flow series from SMARD, as the fallback, returning the net
+   * import by border and time.
+   *
+   * @param array<string> $columns The borders to read
+   * @param int           $from    The earliest Unix timestamp of interest
    *
    * @return array<string,array<string,float>>
    *
    * @throws DataException If the data was invalid
    */
-  private static function readTransfersFromSmard(int $from): array {
+  private static function readTransfersFromSmard(array $columns, int $from): array {
+    $wanted = array_intersect_key(self::TRANSFER_SERIES, array_flip($columns));
+
     $series = self::checked(
-      Smard::read(
-        array_merge(...array_values(self::TRANSFER_SERIES)),
-        $from
-      ),
+      Smard::read(array_merge(...array_values($wanted)), $from, partial: true),
       -self::MAXIMUM_TRANSFER,
       self::MAXIMUM_TRANSFER
     );
 
-    $times = self::allTimes($series);
-    $data  = [];
+    $flows = [];
 
     // SMARD reports exports as positive values and imports as negative ones,
     // both from Germany's point of view, so negating their sum gives the net
     // import: positive when Germany is drawing power from a neighbour
-    foreach (self::TRANSFER_SERIES as $column => list($export, $import)) {
-      $net = [];
+    foreach ($wanted as $column => list($export, $import)) {
+      $flows[$column] = [];
 
-      foreach ($times as $time) {
-        if (isset($series[$export][$time]) && isset($series[$import][$time])) {
-          $net[$time] = round(-($series[$export][$time] + $series[$import][$time]), 3);
+      foreach ($series[$export] as $time => $value) {
+        if (isset($series[$import][$time])) {
+          $flows[$column][$time] = round(-($value + $series[$import][$time]), 3);
         }
       }
-
-      self::carryForward($data, $column, $net, $times);
     }
 
-    return self::complete($data, self::TRANSFER_COLUMNS);
+    return $flows;
   }
 
   /**
@@ -1397,25 +1595,6 @@ class Generation {
     }
 
     return $series;
-  }
-
-  /**
-   * Returns the union of times across a set of series, in ascending order.
-   *
-   * @param array<int,array<string,float>> $series
-   *
-   * @return array<string>
-   */
-  private static function allTimes(array $series): array {
-    $times = [];
-
-    foreach ($series as $values) {
-      $times += $values;
-    }
-
-    ksort($times);
-
-    return array_keys($times);
   }
 
   /**
