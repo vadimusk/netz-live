@@ -121,7 +121,7 @@ The platform the European transmission system operators publish to, and where Ge
 
 Reading the first-hand source rather than a republisher takes about half an hour off the age of the newest figure. Two details of the platform decide most of how that class is written:
 
-- **Generation is read for each of the four control areas and summed**, not for the German control area `10Y1001A1001A83F` as a whole, whose figure is only complete once the last operator has reported. The four sum to the whole to the hundredth of a gigawatt. The whole country's domain is still the one for the flows, and the DE-LU bidding zone `10Y1001A1001A82H`, which includes Luxembourg and so overstates the country by a couple of hundred megawatts, the one for the price.
+- **Generation is read for each of the four control areas and summed**, not for the German control area `10Y1001A1001A83F` as a whole, whose figure is only complete once the last operator has reported. The four sum to the whole to the hundredth of a gigawatt. What each last answered is kept in `/var/lib/netz-live/areas.json` by [AreaCache](classes/Data/AreaCache.php), so that one whose request fails is estimated like one that has not reported. The whole country's domain is still the one for most flows, though the Nordic borders and the Dutch one are read against the bidding zone, and the DE-LU bidding zone `10Y1001A1001A82H`, which includes Luxembourg and so overstates the country by a couple of hundred megawatts, the one for the price.
 - **Points are curve type A03**, a variable-length block: a point appears only where the value changes and holds until the next one or until the period ends. That is right for a border whose flow has not moved all day, and wrong for wind and solar, where a period declaring one point across hours means the operators have not published yet. Each type is therefore held for at most a few quarter hours past a period's last point before the reading is treated as absent; between two points a value is held for as long as it lasts.
 
 Read from here:
@@ -141,7 +141,7 @@ Read from here:
 
 ### [SMARD](https://www.smard.de/)
 
-The electricity market data platform of the [Bundesnetzagentur](https://www.bundesnetzagentur.de/), the German federal network regulator, and the **fallback** for generation and flows: when ENTSO-E cannot be reached, [Generation](classes/Data/Generation.php) reads the same figures from here and prints `(SMARD fallback: …)` into the update log.
+The electricity market data platform of the [Bundesnetzagentur](https://www.bundesnetzagentur.de/), the German federal network regulator, and the **fallback** for generation and flows: when ENTSO-E cannot be reached, or for a single border it has no flow for, [Generation](classes/Data/Generation.php) reads the same figures from here and prints `(SMARD fallback: …)` into the update log.
 
 Being a republisher of ENTSO-E, it can never be fresher — measured over a calm night the two ran neck and neck, ENTSO-E ahead by a quarter hour at most — and during a platform outage both stall together, since they trace to the same submissions. The fallback earns its keep in the extremes rather than the average: on 27 August 2026 SMARD stalled five hours in the morning while ENTSO-E's API timed out through the afternoon, each covering the other.
 
